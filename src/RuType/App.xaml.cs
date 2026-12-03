@@ -422,7 +422,10 @@ public partial class App : Application
         bool layoutDetect = snapshot.Layout.Enabled && ru != IntPtr.Zero && en != IntPtr.Zero && _dict.EnLoaded;
 
         _exclusions.SetBlacklist(snapshot.Exclusions.AppBlacklist);
+        // Подписку UIA держим только при включённой защите паролей: в браузерах на Chromium
+        // она включает режим специальных возможностей (см. docs/INTERNALS.md).
         if (snapshot.Exclusions.SkipPasswordFields) _exclusions.StartFocusTracking();
+        else _exclusions.StopFocusTracking();
 
         // Состояние анализатора и процессора меняется только на потоке хуков.
         _hookDispatcher.BeginInvoke(() =>

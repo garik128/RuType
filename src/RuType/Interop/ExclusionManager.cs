@@ -229,29 +229,86 @@ public sealed class ExclusionManager : IDisposable
         Interlocked.Increment(ref _focusVersion);
     }
 
+    // Швы регистрации подписки (боевые - Automation). SelfTest подменяет их, чтобы
+    // проверить включение/выключение подписки без настоящего UIA.
+    public Action<AutomationFocusChangedEventHandler> AddFocusHandler { get; set; } =
+        Automation.AddAutomationFocusChangedEventHandler;
+    public Action<AutomationFocusChangedEventHandler> RemoveFocusHandler { get; set; } =
+        Automation.RemoveAutomationFocusChangedEventHandler;
+
     private AutomationFocusChangedEventHandler? _focusHandler;
     private int _trackingStarted;
+
+    // Подписка и отписка выполняются по очереди в одной цепочке фоновых задач: выключение
+    // сразу после включения дождётся регистрации и снимет именно её.
+    private readonly object _trackLock = new();
+    private Task _trackChain = Task.CompletedTask;
+
+    /// <summary>Подписка на смену фокуса UIA сейчас запрошена (для самопроверки).</summary>
+    public bool FocusTrackingRequested => Volatile.Read(ref _trackingStarted) != 0;
+
+    private Task Enqueue(Action work)
+    {
+        lock (_trackLock)
+        {
+            // ContinueWith на TaskScheduler.Default - пул потоков (MTA), как и Task.Run.
+            _trackChain = _trackChain.ContinueWith(_ => work(), CancellationToken.None,
+                TaskContinuationOptions.None, TaskScheduler.Default);
+            return _trackChain;
+        }
+    }
 
     /// <summary>
     /// Подписаться на смену фокуса UIA. Регистрация - из фонового (MTA) потока: из
     /// STA-потока UIA-подписки склонны к взаимоблокировкам. Обработчик вызывается на
     /// потоке UIA и хук не задерживает. Повторный вызов ничего не делает.
     /// </summary>
-    public void StartFocusTracking()
+    public Task StartFocusTracking()
     {
-        if (Interlocked.Exchange(ref _trackingStarted, 1) != 0) return;
-        Task.Run(() =>
+        if (Interlocked.Exchange(ref _trackingStarted, 1) != 0) return Task.CompletedTask;
+        return Enqueue(() =>
         {
+            if (_focusHandler != null) return;
             try
             {
-                _focusHandler = OnUiaFocusChanged;
-                Automation.AddAutomationFocusChangedEventHandler(_focusHandler);
+                AutomationFocusChangedEventHandler handler = OnUiaFocusChanged;
+                AddFocusHandler(handler);
+                _focusHandler = handler;
                 RuType.Core.Log.Line("UIA: отслеживание фокуса включено");
             }
             catch (Exception ex)
             {
                 _focusHandler = null;
                 RuType.Core.Log.Line($"UIA: отслеживание фокуса не включилось: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// Снять подписку на смену фокуса UIA (переключатель "Не трогать поля паролей"
+    /// выключен). Пока подписка жива, браузеры на Chromium держат режим специальных
+    /// возможностей и шлют события по каждому изменению страницы - см. docs/INTERNALS.md.
+    /// После остановки подписку можно включить снова через StartFocusTracking.
+    /// </summary>
+    public Task StopFocusTracking()
+    {
+        if (Interlocked.Exchange(ref _trackingStarted, 0) == 0) return Task.CompletedTask;
+        return Enqueue(() =>
+        {
+            var handler = _focusHandler;
+            _focusHandler = null;
+            // Флаг "фокус в пароле" от прежней подписки больше не обновляется - сбросить.
+            _focusState = null;
+            Interlocked.Increment(ref _focusVersion);
+            if (handler == null) return;
+            try
+            {
+                RemoveFocusHandler(handler);
+                RuType.Core.Log.Line("UIA: отслеживание фокуса выключено");
+            }
+            catch (Exception ex)
+            {
+                RuType.Core.Log.Line($"UIA: отслеживание фокуса не снялось: {ex.Message}");
             }
         });
     }
@@ -274,13 +331,9 @@ public sealed class ExclusionManager : IDisposable
 
     public void Dispose()
     {
-        var handler = _focusHandler;
-        if (handler == null) return;
-        _focusHandler = null;
         try
         {
-            Task.Run(() => Automation.RemoveAutomationFocusChangedEventHandler(handler))
-                .Wait(TimeSpan.FromMilliseconds(500));
+            StopFocusTracking().Wait(TimeSpan.FromMilliseconds(500));
         }
         catch
         {

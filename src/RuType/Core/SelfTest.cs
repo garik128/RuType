@@ -373,6 +373,39 @@ public static class SelfTest
             try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
         }
 
+        // Подписка UIA на фокус снимается при выключении защиты паролей и включается снова.
+        // Пока она жива, браузеры на Chromium держат режим специальных возможностей.
+        {
+            var m = new ExclusionManager();
+            int added = 0, removed = 0;
+            object? lastAdded = null, lastRemoved = null;
+            m.AddFocusHandler = h => { added++; lastAdded = h; };
+            m.RemoveFocusHandler = h => { removed++; lastRemoved = h; };
+            var wait = TimeSpan.FromSeconds(5);
+            bool done = m.StartFocusTracking().Wait(wait);
+            done &= m.StartFocusTracking().Wait(wait);            // повтор ничего не делает
+            bool afterStart = added == 1 && removed == 0 && m.FocusTrackingRequested;
+            m.ReportFocusChanged((IntPtr)1, isPassword: true);
+            done &= m.StopFocusTracking().Wait(wait);
+            done &= m.StopFocusTracking().Wait(wait);             // повтор ничего не делает
+            bool afterStop = removed == 1 && ReferenceEquals(lastAdded, lastRemoved) && !m.FocusTrackingRequested;
+            // флаг "фокус в пароле" от снятой подписки не должен жить дальше
+            m.ForegroundWindow = () => (IntPtr)1;
+            m.FocusedControl = () => IntPtr.Zero;
+            bool stateCleared = !m.IsPasswordFast();
+            // включение сразу после выключения: обе операции по очереди, без гонки
+            m.StopFocusTracking();
+            var t1 = m.StartFocusTracking();
+            var t2 = m.StopFocusTracking();
+            var t3 = m.StartFocusTracking();
+            done &= Task.WhenAll(t1, t2, t3).Wait(wait);
+            bool restart = added == 3 && removed == 2 && m.FocusTrackingRequested;
+            m.Dispose();
+            bool disposed = removed == 3 && !m.FocusTrackingRequested;
+            Check($"подписка UIA: вкл/выкл/снова вкл (add {added}, remove {removed})",
+                done && afterStart && afterStop && stateCleared && restart && disposed);
+        }
+
         uint il = ExclusionManager.OwnIntegrityLevel;
         Check($"уровень целостности процесса прочитан (0x{il:X})", il >= 0x1000);
         IntPtr shell = NativeMethods.GetShellWindow();
